@@ -3,7 +3,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -11,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/cupsadarius/pr-glance/command"
 	"github.com/cupsadarius/pr-glance/glance"
@@ -57,8 +57,6 @@ func view(ctx context.Context, args []string) error {
 	if self == "" {
 		return errors.New("REX_BLOCK is not set; run inside a Rex terminal")
 	}
-	// Rex accepts a block ID wherever it takes a session; REX_SESSION is optional.
-	session := cmp.Or(os.Getenv("REX_SESSION"), self)
 	dir, err := stateDir()
 	if err != nil {
 		return err
@@ -70,7 +68,12 @@ func view(ctx context.Context, args []string) error {
 		_, err := runner.Run(ctx, "", "rex", "zoom", "-b", self)
 		return err
 	}
-	resolver := rex.NewResolver(runner, session, self, *from)
+	resolver := rex.NewResolver(self, *from)
+	ctx, stop := context.WithCancel(ctx)
+	var following sync.WaitGroup
+	following.Go(func() { resolver.Follow(ctx) })
+	defer following.Wait()
+	defer stop()
 	return glance.Run(ctx, glance.Options{Resolver: resolver, StateDir: dir, Zoom: zoom})
 }
 

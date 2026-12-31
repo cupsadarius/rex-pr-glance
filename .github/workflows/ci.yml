@@ -22,7 +22,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        include:
+          - os: macos-latest
+            rex: rex-darwin-arm64.zip
+            sha256: d03d35c9a4f5c390a045e8e47f149b46d44baf1bacae6a1b0db926e8a0dbebfd
+          - os: ubuntu-latest
+            rex: rex-linux-amd64.tar.gz
+            sha256: 72d7f048dcc5c49496a45f9fd1399664519442bbaf989ec31283f5bc3dd54eb6
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,6 +38,17 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
+
+      # The tests run follow.lua on a private Rex server. The archive is pinned to
+      # one release (1.1.0-preview.4) and its checksum, like the actions.
+      - name: Install Rex
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o rex-archive "https://blob.superlogical.com/download/rex/preview/7d21151e83b8e4add3ca8c690a676058c9d47a90/${{ matrix.rex }}"
+          echo "${{ matrix.sha256 }}  rex-archive" | shasum -a 256 -c
+          mkdir rex-bin
+          tar -xf rex-archive -C rex-bin
+          echo "$PWD/rex-bin" >> "$GITHUB_PATH"
 
       - name: gofmt
         run: |

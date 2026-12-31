@@ -7,12 +7,12 @@ checks, reviewers, open threads, stack, activity, comments and review threads,
 read through your authenticated `gh`. It is read-only against GitHub.
 
 The pane follows the terminal you work in. When you focus another terminal in
-the same window, the pane shows that terminal's checkout within two seconds.
+the same window, the pane shows that terminal's checkout within three seconds.
 When you focus the pane itself, it keeps the last terminal.
 
 ## Prerequisites
 
-- Rex
+- Rex with event handlers in `rex do` scripts (tested with 1.1.0-preview.4)
 - `git`
 - `gh`, authenticated (`gh auth login`)
 - a POSIX shell, `tar`, `gzip` and `sha256sum` or `shasum`, for the installer
@@ -72,13 +72,20 @@ require("rex-pr-glance").setup{
 ## The binary
 
 `rex-pr-glance view [--from BLOCK]` runs the pane. It needs `REX_BLOCK`, which
-Rex sets in every terminal, and uses `REX_SESSION` when set. `--from` names the terminal to
-follow first. It reads Rex state with `rex session inspect --json` and
-`rex block call process` every two seconds. It polls GitHub only while its
-window is its session's active window, no other block is zoomed over it, and a
-Rex app is attached to the session. The Rex app attaches to every session, so
-a pane in a session you are not looking at still polls when its window is that
-session's active window.
+Rex sets in every terminal. `--from` names the terminal to follow first.
+
+The pane follows Rex by events. It keeps one `rex do` process open, which runs
+an embedded Lua script on the pane's session and reports each change of focus,
+tab, zoom, directory and attached client. While nothing changes, the pane sends
+no request to the Rex server. If that process ends, the pane keeps what it shows
+and starts the process again, first after one second and at most once a minute
+later on. If that does not help, the pane also shows the error. The process ends
+with the pane.
+
+It polls GitHub only while its window is its session's active window, no other
+block is zoomed over it, and a Rex app is attached to the session. The Rex app
+attaches to every session, so a pane in a session you are not looking at still
+polls when its window is that session's active window.
 
 `z` in the pane runs `rex zoom` on the pane. Every other key is PR Glance's; see
 its [controls](https://github.com/cupsadarius/pr-glance#controls).

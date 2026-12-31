@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/cupsadarius/pr-glance/glance"
 	"github.com/cupsadarius/pr-glance/model"
@@ -16,11 +14,8 @@ import (
 
 const terminal = "com.superlogical.terminal.shell"
 
-type Runner interface {
-	Run(ctx context.Context, cwd string, argv ...string) (string, error)
-}
-
-// View is the part of `rex session inspect --json` the resolver reads.
+// View is the state follow.lua prints: the session as `rex session inspect
+// --json` shows it, with only the pane's own window.
 type View struct {
 	ActiveWindowID string `json:"active_window_id"`
 	Clients        []struct {
@@ -39,6 +34,8 @@ type View struct {
 			} `json:"blocks"`
 		} `json:"layers"`
 	} `json:"windows"`
+	// Dirs maps the other blocks of the window to a path or a file:// URL.
+	Dirs map[string]string `json:"dirs"`
 }
 
 // Select picks the working block: the focused terminal in self's window,
@@ -99,70 +96,69 @@ func decodePWD(raw string) string {
 	return u.Path
 }
 
+// Resolver returns the last state that Follow received.
 type Resolver struct {
-	runner        Runner
-	session, self string
-	mu            sync.Mutex
-	working       string
+	self   string
+	stream func(ctx context.Context, emit func([]byte)) error
+	ready  chan struct{} // closed at the first state or failure
+	once   sync.Once
+	mu     sync.Mutex
+	source model.Source
+	err    error
 }
 
-// NewResolver follows the working block of self's window; initial is the block
-// that was focused when the pane opened.
-func NewResolver(r Runner, session, self, initial string) *Resolver {
-	return &Resolver{runner: r, session: session, self: self, working: initial}
-}
-
-func (r *Resolver) Resolve(ctx context.Context) (model.Source, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	out, err := r.runner.Run(ctx, "", "rex", "session", "inspect", r.session, "--json")
-	if err != nil {
-		return model.Source{}, err
+// NewResolver needs a running Follow; initial is the block that was focused
+// when the pane opened.
+func NewResolver(self, initial string) *Resolver {
+	return &Resolver{
+		self: self,
+		stream: func(ctx context.Context, emit func([]byte)) error {
+			return run(ctx, followScript, self, emit)
+		},
+		ready:  make(chan struct{}),
+		source: model.Source{PaneID: initial},
 	}
-	var v View
-	if err := json.Unmarshal([]byte(out), &v); err != nil {
-		return model.Source{}, fmt.Errorf("decode rex session: %w", err)
+}
+
+// Resolve blocks until Follow gets a first state or failure.
+func (r *Resolver) Resolve(ctx context.Context) (model.Source, error) {
+	select {
+	case <-r.ready:
+	case <-ctx.Done():
+		return model.Source{}, ctx.Err()
 	}
 	r.mu.Lock()
-	working, visible := Select(v, r.self, r.working)
-	r.working = working
+	s, err := r.source, r.err
 	r.mu.Unlock()
-	s := model.Source{PaneID: working, Visible: visible}
-	if working == "" {
-		s.EmptyReason = model.NoWorkingPane
-		return s, nil
+	if err != nil || s.EmptyReason != "" {
+		return s, err
 	}
-	s.CWD = r.dir(ctx, working)
 	return glance.Checkout(ctx, s)
 }
 
-// dir is the foreground process's directory, which needs no shell support,
-// else the directory the terminal last reported.
-func (r *Resolver) dir(ctx context.Context, block string) string {
-	if out, err := r.runner.Run(ctx, "", "rex", "block", "call", "process", "-b", block); err == nil {
-		var p struct {
-			Foreground, Child struct {
-				CWD string `json:"cwd"`
-			}
-		}
-		if json.Unmarshal([]byte(out), &p) == nil {
-			if p.Foreground.CWD != "" {
-				return p.Foreground.CWD
-			}
-			if p.Child.CWD != "" {
-				return p.Child.CWD
-			}
-		}
+// update takes the state in line and reports whether line had one.
+func (r *Resolver) update(line []byte) bool {
+	var v View
+	if err := json.Unmarshal(line, &v); err != nil {
+		r.fail(fmt.Errorf("decode rex state: %w", err))
+		return false
 	}
-	out, err := r.runner.Run(ctx, "", "rex", "block", "call", "pwd", "-b", block)
-	if err != nil {
-		return ""
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	working, visible := Select(v, r.self, r.source.PaneID)
+	r.source, r.err = model.Source{PaneID: working, Visible: visible, CWD: decodePWD(v.Dirs[working])}, nil
+	if working == "" {
+		r.source.EmptyReason = model.NoWorkingPane
 	}
-	var p struct {
-		PWD string `json:"pwd"`
-	}
-	if json.Unmarshal([]byte(out), &p) != nil {
-		return ""
-	}
-	return strings.TrimSpace(decodePWD(p.PWD))
+	r.once.Do(func() { close(r.ready) })
+	return true
+}
+
+// fail makes Resolve report err until the next state. The pane keeps what it
+// shows.
+func (r *Resolver) fail(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.err = err
+	r.once.Do(func() { close(r.ready) })
 }
