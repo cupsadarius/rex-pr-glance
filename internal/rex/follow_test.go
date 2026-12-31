@@ -258,19 +258,22 @@ end
 	await(t, lines, "the state after the change", focused(p.b))
 }
 
+// The focus in the states proves nothing here: each read can fall on the same
+// block. The first read comes before the events, so the later ones count.
 func TestScriptReadsWhileEventsKeepComing(t *testing.T) {
 	needsRex(t)
 	t.Parallel()
 	p := newPanes(t)
-	lines := p.start(t, fmt.Sprintf(`
+	lines := p.start(t, countReads+fmt.Sprintf(`
 local n = 0
 rex.every(0.1, function()
   n = n + 1
   rex.session.focus_block{ block_id = n %% 2 == 0 and %q or %q }
 end)
 `, p.a, p.b))
-	await(t, lines, "a state with b during steady events", focused(p.b))
-	await(t, lines, "a state with a during steady events", focused(p.a))
+	for i := range 4 {
+		await(t, lines, fmt.Sprintf("read %d during steady events", i+1), func(line string, _ View) bool { return line == "read" })
+	}
 }
 
 func TestScriptSurvivesABlockThatClosesDuringTheRead(t *testing.T) {
