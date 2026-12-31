@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/cupsadarius/pr-glance/model"
 )
@@ -90,16 +93,6 @@ func TestSelectVisibility(t *testing.T) {
 	}
 }
 
-func TestResolveFallsBackToChildCWD(t *testing.T) {
-	b, _ := os.ReadFile("testdata/session.json")
-	dir := t.TempDir()
-	f := &fakeRunner{session: string(b), process: `{"foreground":{},"child":{"cwd":"` + dir + `"}}`}
-	s, err := NewResolver(f, "session:s1", "block:glance", "").Resolve(context.Background())
-	if err != nil || s.CWD != dir {
-		t.Fatalf("source = %+v, err = %v", s, err)
-	}
-}
-
 func TestDecodePWD(t *testing.T) {
 	if got := decodePWD("file://Host.local/Users/a%20b/c"); got != "/Users/a b/c" {
 		t.Fatalf("got %q", got)
@@ -109,57 +102,199 @@ func TestDecodePWD(t *testing.T) {
 	}
 }
 
-type fakeRunner struct {
-	session    string
-	process    string
-	processErr error
-	pwd        string
-	calls      []string
-}
-
-func (f *fakeRunner) Run(_ context.Context, _ string, argv ...string) (string, error) {
-	line := strings.Join(argv, " ")
-	f.calls = append(f.calls, line)
-	switch {
-	case strings.HasPrefix(line, "rex session inspect session:s1 --json"):
-		return f.session, nil
-	case strings.HasPrefix(line, "rex block call process -b block:editor"):
-		return f.process, f.processErr
-	case strings.HasPrefix(line, "rex block call pwd -b block:editor"):
-		return f.pwd, nil
-	}
-	return "", errors.New("unexpected: " + line)
-}
-
-func TestResolveUsesProcessCWD(t *testing.T) {
-	b, _ := os.ReadFile("testdata/session.json")
-	dir := t.TempDir()
-	f := &fakeRunner{session: string(b), process: `{"foreground":{"cwd":"` + dir + `"},"child":{"cwd":"/elsewhere"}}`}
-	s, err := NewResolver(f, "session:s1", "block:glance", "").Resolve(context.Background())
+// state is the session in testdata as one line of JSON, after edit.
+func state(t *testing.T, edit func(*View)) string {
+	t.Helper()
+	b, err := json.Marshal(view(t, edit))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.CWD != dir || s.PaneID != "block:editor" || !s.Visible || s.EmptyReason != model.NotGit {
-		t.Fatalf("source = %+v", s)
+	return string(b)
+}
+
+// keepFollowing runs r.Follow until the test ends.
+func keepFollowing(t *testing.T, r *Resolver) {
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); r.Follow(ctx) }()
+	t.Cleanup(func() { stop(); <-done })
+}
+
+func follow(t *testing.T, stream func(context.Context, func([]byte)) error) *Resolver {
+	r := NewResolver("block:glance", "")
+	r.stream = stream
+	keepFollowing(t, r)
+	return r
+}
+
+// open is a stream that sends lines and then stays open.
+func open(lines ...string) func(context.Context, func([]byte)) error {
+	return func(ctx context.Context, emit func([]byte)) error {
+		for _, l := range lines {
+			emit([]byte(l))
+		}
+		<-ctx.Done()
+		return ctx.Err()
 	}
-	f.processErr = errors.New("no process")
-	f.pwd = `{"pwd":"file://Host.local` + dir + `"}`
-	if s, err = NewResolver(f, "session:s1", "block:glance", "").Resolve(context.Background()); err != nil || s.CWD != dir {
-		t.Fatalf("pwd fallback: source = %+v, err = %v", s, err)
+}
+
+func TestResolveUsesDirectoryOfWorkingBlock(t *testing.T) {
+	dir := t.TempDir()
+	for _, reported := range []string{dir, "file://Host.local" + dir} {
+		r := follow(t, open(state(t, func(v *View) {
+			v.Dirs = map[string]string{"block:editor": reported, "block:claude": "/elsewhere"}
+		})))
+		s, err := r.Resolve(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.CWD != dir || s.PaneID != "block:editor" || !s.Visible || s.EmptyReason != model.NotGit {
+			t.Fatalf("source for %q = %+v", reported, s)
+		}
 	}
 }
 
 func TestResolveWithoutWorkingBlock(t *testing.T) {
-	f := &fakeRunner{session: `{"active_window_id":"window:w1","windows":[{"window_id":"window:w1","focused_block_id":"block:glance","layers":[{"blocks":[{"block_id":"block:glance","flavor":"com.superlogical.terminal.shell"}]}]}]}`}
-	s, err := NewResolver(f, "session:s1", "block:glance", "").Resolve(context.Background())
+	r := follow(t, open(state(t, func(v *View) {
+		v.Windows[0].Layers[0].Blocks = v.Windows[0].Layers[0].Blocks[2:]
+	})))
+	s, err := r.Resolve(t.Context())
 	if err != nil || s.EmptyReason != model.NoWorkingPane {
 		t.Fatalf("source = %+v, err = %v", s, err)
 	}
 }
 
-func TestResolveReportsRexFailure(t *testing.T) {
-	f := &fakeRunner{}
-	if _, err := NewResolver(f, "session:bad", "block:glance", "").Resolve(context.Background()); err == nil {
-		t.Fatal("a failed rex call was not reported")
+func TestResolveKeepsPreviousBlockWhenSelfGetsFocus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := follow(t, open(
+			state(t, func(v *View) { v.Windows[0].FocusedBlockID = "block:claude" }),
+			state(t, func(v *View) { v.Windows[0].FocusedBlockID = "block:glance" }),
+		))
+		synctest.Wait()
+		if s, err := r.Resolve(t.Context()); err != nil || s.PaneID != "block:claude" {
+			t.Fatalf("source = %+v, err = %v", s, err)
+		}
+	})
+}
+
+func TestResolveStartsWithTheInitialBlock(t *testing.T) {
+	r := NewResolver("block:glance", "block:claude")
+	r.stream = open(state(t, func(v *View) { v.Windows[0].FocusedBlockID = "block:glance" }))
+	keepFollowing(t, r)
+	if s, err := r.Resolve(t.Context()); err != nil || s.PaneID != "block:claude" {
+		t.Fatalf("source = %+v, err = %v", s, err)
 	}
+}
+
+func TestUnreadableLineDoesNotStopTheStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cut := state(t, nil)[:40]
+		r := follow(t, open(cut, "not json",
+			state(t, func(v *View) { v.Windows[0].FocusedBlockID = "block:claude" })))
+		synctest.Wait()
+		if s, err := r.Resolve(t.Context()); err != nil || s.PaneID != "block:claude" {
+			t.Fatalf("source = %+v, err = %v", s, err)
+		}
+	})
+}
+
+func TestResolveReportsUnreadableLine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		good := state(t, nil)
+		for _, lines := range [][]string{{"not json"}, {good, `{"windows":{}}`}} {
+			r := follow(t, open(lines...))
+			synctest.Wait()
+			if _, err := r.Resolve(t.Context()); err == nil || !strings.Contains(err.Error(), "decode rex state") {
+				t.Fatalf("err after %q = %v", lines, err)
+			}
+		}
+	})
+}
+
+func TestResolveWaitsForTheFirstState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := follow(t, func(ctx context.Context, emit func([]byte)) error {
+			time.Sleep(3 * time.Second)
+			return open(state(t, nil))(ctx, emit)
+		})
+		for _, want := range []error{context.DeadlineExceeded, nil} {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			s, err := r.Resolve(ctx)
+			cancel()
+			if !errors.Is(err, want) || (want == nil && s.PaneID != "block:editor") {
+				t.Fatalf("source = %+v, err = %v, want err %v", s, err, want)
+			}
+		}
+	})
+}
+
+func TestFollowRestartsWithGrowingDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		away := errors.New("server went away")
+		var starts []time.Duration
+		began := time.Now()
+		r := follow(t, func(_ context.Context, emit func([]byte)) error {
+			starts = append(starts, time.Since(began)/time.Second)
+			emit([]byte(state(t, nil)))
+			return away
+		})
+		time.Sleep(50 * time.Second)
+		synctest.Wait()
+		if s, err := r.Resolve(t.Context()); err != nil || s.PaneID != "block:editor" {
+			t.Fatalf("last state was not kept: source = %+v, err = %v", s, err)
+		}
+		time.Sleep(150 * time.Second)
+		synctest.Wait()
+		// Delays of 1, 2, 4, 8, 16, 32 and then 60 seconds.
+		if want := []time.Duration{0, 1, 3, 7, 15, 31, 63, 123, 183}; !slices.Equal(starts, want) {
+			t.Fatalf("starts = %d, want %d", starts, want)
+		}
+		if _, err := r.Resolve(t.Context()); !errors.Is(err, away) {
+			t.Fatalf("err = %v, want %v: the runs keep failing", err, away)
+		}
+	})
+}
+
+func TestFollowResetsDelayAfterLongRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var starts []time.Duration
+		began := time.Now()
+		follow(t, func(ctx context.Context, emit func([]byte)) error {
+			starts = append(starts, time.Since(began)/time.Second)
+			if len(starts) == 4 {
+				time.Sleep(time.Hour)
+			}
+			if len(starts) == 5 {
+				<-ctx.Done()
+			}
+			return errors.New("server went away")
+		})
+		time.Sleep(2 * time.Hour)
+		synctest.Wait()
+		if want := []time.Duration{0, 1, 3, 7, 7 + 3600 + 1}; !slices.Equal(starts, want) {
+			t.Fatalf("starts = %d, want %d", starts, want)
+		}
+	})
+}
+
+func TestResolveReportsRunWithoutState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gone := errors.New("no Rex server is running")
+		runs := 0
+		r := follow(t, func(ctx context.Context, emit func([]byte)) error {
+			if runs++; runs == 2 {
+				return open(state(t, nil))(ctx, emit)
+			}
+			return gone
+		})
+		synctest.Wait()
+		if _, err := r.Resolve(t.Context()); !errors.Is(err, gone) {
+			t.Fatalf("err = %v, want %v", err, gone)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if s, err := r.Resolve(t.Context()); err != nil || s.PaneID != "block:editor" {
+			t.Fatalf("source = %+v, err = %v", s, err)
+		}
+	})
 }

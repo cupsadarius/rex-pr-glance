@@ -4,7 +4,7 @@
 
 **Goal:** A Rex plugin that opens PR Glance beside the focused terminal block and keeps it pointed at the block the user works in.
 
-**Architecture:** Two parts in one repo. `init.lua` (a Lua module loaded from `~/.config/rex/init.lua`) defines the `pr_glance` action that opens, focuses or closes the pane. A Go binary `rex-pr-glance` runs in that pane: it imports `github.com/cupsadarius/pr-glance/glance` and supplies a resolver that polls `rex session inspect --json` to find the working block, its directory, and whether the pane is visible.
+**Architecture:** Two parts in one repo. `init.lua` (a Lua module loaded from `~/.config/rex/init.lua`) defines the `pr_glance` action that opens, focuses or closes the pane. A Go binary `rex-pr-glance` runs in that pane: it imports `github.com/cupsadarius/pr-glance/glance` and supplies a resolver that follows the session through one `rex do` script to find the working block, its directory, and whether the pane is visible.
 
 **Tech Stack:** Go 1.25, `github.com/cupsadarius/pr-glance v0.2.0`, Rex Lua config API, `rex` CLI, GoReleaser v2.
 
@@ -14,15 +14,15 @@
 
 - Documented Rex interfaces only: `init.lua` API (`rex.action`, `rex.call`, `rex.layout.block`) and the `rex` CLI. No block plugin.
 - No TUI, GitHub or git logic in this repo: it calls `glance.Run` and `glance.Checkout`.
-- Binary env: `REX_SESSION` and `REX_BLOCK` (Rex sets both in every terminal). Missing either → exit with a clear error.
+- Binary env: `REX_BLOCK` (Rex sets it in every terminal; Rex takes a block ID as a session). Missing → exit with a clear error.
 - Cache: `$XDG_STATE_HOME/rex-pr-glance`, default `~/.local/state/rex-pr-glance`.
 - Pane label `pr-glance`; default split side right, `ratio = 0.65` (the anchor keeps 65%).
 - Release: `v0.1.0`; 4 archives (darwin/linux × amd64/arm64) + `checksums.txt`; `scripts/install.sh` downloads the archive for `VERSION` and checks SHA-256 (copied from herdr-pr-glance).
 
 ## Rulings against the spec
 
-- **Polling, not `rex events`.** The core already calls `Resolve` every 2 s; one `rex session inspect --json` per call gives the active window, each window's `focused_block_id` and the attached clients. An event stream adds a goroutine and reconnect logic for no visible gain. Cost if wrong: up to 2 s lag on a focus switch, same as Herdr.
-- **Directory from `process`, then `pwd`.** `rex block call process` gives the foreground process cwd (works without OSC 7); `pwd` is the fallback. Same order as `rex-worktrunk`.
+- **Events, not polling** (2026-12-31; replaces "Polling, not `rex events`"). Each `rex` command is a new connection, and the server tells every client with the full event scope about each connect and disconnect. Two panes that polled every 2 s caused 480 events a minute with nothing changing, which kept the radio of a phone client on. Now each pane keeps one `rex do` process with `internal/rex/follow.lua`, which prints the state after each change; `Resolve` returns the last state from memory. Two idle panes cause 0 events. Cost: a goroutine, a restart delay, and one more process for each pane. The lag is at most about 3 s: 0.3 s to collect a burst, the read, then the 2 s tick of the core.
+- **Directory from `process`, then `pwd`.** The terminal's `process` method gives the foreground process cwd (works without OSC 7); `pwd` is the fallback. Same order as `rex-worktrunk`.
 
 ## Review Focus
 
@@ -30,11 +30,13 @@
 2. The working block closes → fall back to another terminal block in the same window, else `NoWorkingPane` (test `TestSelectFallsBackWhenWorkingClosed`).
 3. Glance window not active, or only CLI clients attached → `Visible = false`, so no GitHub polling (test `TestSelectVisibility`).
 4. `pwd` returns a `file://host/path%20with%20space` URL → decoded path (test `TestDecodePWD`).
-5. `rex` call fails (server restart) → `Resolve` returns the error; the core shows it and retries; no crash.
+5. The script ends (server restart) → the pane keeps the last state and starts it again. A run that gave no state, or runs that end again and again → `Resolve` returns its error; the core shows it and keeps the last state; no crash.
 
 ---
 
 ### Task 1: Resolver (Go)
+
+> History: the ruling "Events, not polling" replaced the poll below. `Runner`, the `NewResolver` signature, `TestResolveUsesProcessCWD` and step 3 are gone; see `internal/rex/follow.go` and `follow.lua`.
 
 **Files:** `go.mod`, `internal/rex/resolver.go`, `internal/rex/resolver_test.go`, `internal/rex/testdata/session.json`
 
@@ -59,8 +61,8 @@
 
 **Files:** `cmd/rex-pr-glance/main.go`, `cmd/rex-pr-glance/main_test.go`
 
-- `rex-pr-glance view [--from BLOCK]`, `rex-pr-glance version`. `view` needs `REX_SESSION`, `REX_BLOCK`; zoom runs `rex zoom -b $REX_BLOCK` bounded by `glance.ActionTimeout`.
-- [ ] Tests: `TestVersionAndUnknownSubcommands`; `TestViewRequiresRexEnvironment` (unset `REX_SESSION` → error mentions `REX_SESSION`); `TestStateDir` (XDG + HOME fallback → `rex-pr-glance`). RED, implement, GREEN, commit.
+- `rex-pr-glance view [--from BLOCK]`, `rex-pr-glance version`. `view` needs `REX_BLOCK`; zoom runs `rex zoom -b $REX_BLOCK` bounded by `glance.ActionTimeout`.
+- [ ] Tests: `TestVersionAndUnknownSubcommands`; `TestViewRequiresRexEnvironment` (unset `REX_BLOCK` → error mentions `REX_BLOCK`); `TestStateDir` (XDG + HOME fallback → `rex-pr-glance`). RED, implement, GREEN, commit.
 
 ### Task 3: init.lua
 
